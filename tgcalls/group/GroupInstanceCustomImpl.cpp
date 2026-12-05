@@ -967,11 +967,6 @@ public:
     _getVideoSource(descriptor.getVideoSource),
     _disableIncomingChannels(descriptor.disableIncomingChannels),
     _useDummyChannel(descriptor.useDummyChannel),
-    // With DRED a fixed 40 kbit/s (GroupOpusDred.h), whatever the app asks; no DRED without usable weights.
-    _outgoingAudioBitrateKbit(groupDredFixedPacketLossPercent(descriptor.dredFixedPacketLossPercent,
-                                                              groupOpusDnnWeightsUsable(descriptor.opusDnnWeights)) > 0
-                                  ? kGroupDredBitrateBps / 1000
-                                  : descriptor.outgoingAudioBitrateKbit),
     _dredFixedPacketLossPercent(groupDredFixedPacketLossPercent(descriptor.dredFixedPacketLossPercent,
                                                                 groupOpusDnnWeightsUsable(descriptor.opusDnnWeights))),
     _dredReceiveEnabled(groupDredReceiveEnabled(descriptor.dredReceiveEnabled,
@@ -1001,7 +996,12 @@ public:
     _missingPacketBuffer(50),
     _onMutedSpeechActivityDetected(std::move(descriptor.onMutedSpeechActivityDetected)),
     _stereoMode(descriptor.enableStereoMode),
-    _customBitrate(descriptor.customBitrate),
+    // With DRED a fixed 40 kbit/s (GroupOpusDred.h), whatever the app asks; no DRED without usable weights.
+    _customBitrate(_dredFixedPacketLossPercent > 0
+                      ? kGroupDredBitrateBps / 1000
+                      : (descriptor.customBitrate && descriptor.customBitrate != 32)
+                          ? descriptor.customBitrate
+                          : descriptor.outgoingAudioBitrateKbit),
     _HDVideo(descriptor.enableHDVideo) {
         assert(_threads->getMediaThread()->IsCurrent());
 
@@ -1513,6 +1513,8 @@ public:
         outgoingVideoDescription->set_codecs(outgoingVideoCodecs);
         if (_HDVideo) {
             outgoingVideoDescription->set_bandwidth(20000000);
+        } else if (!_iosInAppScreencast) {
+            outgoingVideoDescription->set_bandwidth(1300000);
         }
         outgoingVideoDescription->AddStream(videoSendStreamParams);
 
@@ -1882,41 +1884,20 @@ public:
             _outgoingAudioChannel->SetRtpTransport(_rtpTransport);
         });
 
-        uint16_t opusMinBitrateKbps = _outgoingAudioBitrateKbit;
-        uint16_t opusMaxBitrateKbps = _outgoingAudioBitrateKbit;
-        uint16_t opusStartBitrateKbps = _outgoingAudioBitrateKbit;
-        uint8_t opusPTimeMs = 120;
+        const auto stereo = _stereoMode
+            && _videoContentType != VideoContentType::Screencast;
+        const auto opusPTimeMs = (_customBitrate >= 64
+            && _videoContentType != VideoContentType::Screencast) ? 10 : 120;
 
-        webrtc::Codec opusCodec = webrtc::CreateAudioCodec(111, "opus", 48000, 2);
+        auto opusCodec = webrtc::CreateAudioCodec(111, "opus", 48000, 2);
         opusCodec.AddFeedbackParam(webrtc::FeedbackParam(webrtc::kRtcpFbParamTransportCc));
-        if (_customBitrate > 32 || _stereoMode) {
-            if (_customBitrate) {
-                opusMinBitrateKbps = _customBitrate;
-                opusMaxBitrateKbps = _customBitrate;
-                opusStartBitrateKbps = _customBitrate;
-            }
-            if (_customBitrate >= 64 && _videoContentType != VideoContentType::Screencast) {
-                opusPTimeMs = 10;
-                opusCodec.SetParam(webrtc::kCodecParamMaxAverageBitrate, _customBitrate * 1000 * 2);
-                opusCodec.SetParam(webrtc::kCodecParamStereo, 1);
-                RTC_LOG(LS_INFO) << "Stereo mode is enabled.";
-            } else {
-                opusMinBitrateKbps = 32;
-                opusMaxBitrateKbps = 32;
-                opusStartBitrateKbps = 32;
-                opusCodec.SetParam(webrtc::kCodecParamMaxAverageBitrate, _customBitrate * 1000);
-                if (_videoContentType == VideoContentType::Screencast) {
-                    opusCodec.SetParam(webrtc::kCodecParamStereo, 0);
-                } else {
-                    opusCodec.SetParam(webrtc::kCodecParamStereo, _stereoMode ? 1 : 0);
-                }
-            }
-        }
-        opusCodec.SetParam(webrtc::kCodecParamMinBitrate, opusMinBitrateKbps);
-        opusCodec.SetParam(webrtc::kCodecParamStartBitrate, opusStartBitrateKbps);
-        opusCodec.SetParam(webrtc::kCodecParamMaxBitrate, opusMaxBitrateKbps);
+        opusCodec.SetParam(webrtc::kCodecParamMinBitrate, _customBitrate);
+        opusCodec.SetParam(webrtc::kCodecParamStartBitrate, _customBitrate);
+        opusCodec.SetParam(webrtc::kCodecParamMaxBitrate, _customBitrate);
         opusCodec.SetParam(webrtc::kCodecParamUseInbandFec, 1);
         opusCodec.SetParam(webrtc::kCodecParamPTime, opusPTimeMs);
+        opusCodec.SetParam(webrtc::kCodecParamMaxAverageBitrate, _customBitrate * 1000);
+        opusCodec.SetParam(webrtc::kCodecParamStereo, stereo ? 1 : 0);
 
         auto outgoingAudioDescription = std::make_unique<webrtc::AudioContentDescription>();
         outgoingAudioDescription->AddRtpHeaderExtension(webrtc::RtpExtension(webrtc::RtpExtension::kAudioLevelUri, webrtc::RtpHeaderExtensionId(1)));
@@ -2375,19 +2356,11 @@ public:
             }
             preferences.max_bitrate_bps = kGroupDredBitrateBps;
         } else {
-            if (_customBitrate >= 64 && !_stereoMode) {
-                preferences.min_bitrate_bps = 32 * 1000;
-                if (resetStartBitrate) {
-                    preferences.start_bitrate_bps = 32 * 1000;
-                }
-                preferences.max_bitrate_bps = 32 * 1000;
-            } else {
-                preferences.min_bitrate_bps = _customBitrate * 1000;
-                if (resetStartBitrate) {
-                    preferences.start_bitrate_bps = _customBitrate * 1000;
-                }
-                preferences.max_bitrate_bps = _customBitrate * 1000;
+            preferences.min_bitrate_bps = _customBitrate * 1000;
+            if (resetStartBitrate) {
+                preferences.start_bitrate_bps = _customBitrate * 1000;
             }
+            preferences.max_bitrate_bps = _customBitrate * 1000;
         }
 
         settings.min_bitrate_bps = preferences.min_bitrate_bps;
@@ -3502,7 +3475,6 @@ private:
     std::function<webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface>()> _getVideoSource;
     bool _disableIncomingChannels = false;
     bool _useDummyChannel{true};
-    int _outgoingAudioBitrateKbit{32};
     // See GroupInstanceDescriptor::dredFixedPacketLossPercent, dredReceiveEnabled, opusDnnWeights (GroupOpusDred.h).
     int _dredFixedPacketLossPercent{0};
     bool _dredReceiveEnabled{false};
@@ -3629,7 +3601,7 @@ private:
     std::map<int32_t, FrameTransformerPayloadType> _payloadTypeMapping;
 
     bool _stereoMode = false;
-    uint16_t _customBitrate = 32;
+    int _customBitrate = 32;
     bool _HDVideo = false;
 };
 
